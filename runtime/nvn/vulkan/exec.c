@@ -4178,12 +4178,14 @@ static bool cb1_opaque(void) {
     }
     return on > 0;
 }
-// (maxwell_finite_position, shader.h) Mali; LARECOMP_FINITE_POSITION=0 / 1: off / on any GPU
+// (maxwell_finite_position, shader.h) LARECOMP_FINITE_POSITION=1: on (any GPU). Off by default: a triangle with one
+// such vertex and two good ones becomes a huge one across the view - with MaliSX2 0.6.2 on a Mali-G68 the world was a
+// flat green; Arm's r32p1 showed no difference with it on or off (12/12).
 static bool finite_position(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("LARECOMP_FINITE_POSITION");
-        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
+        on = e ? atoi(e) != 0 : 0;
         if (on) LOG("[vk] shaders: vertex positions with a NaN moved out of the view\n");
     }
     return on > 0;
