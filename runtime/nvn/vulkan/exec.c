@@ -11170,11 +11170,30 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (k.divisor[s] > 1) key_div_mask |= 1u << s;
             }
         }
+        // A UI shadow mask buffer's copy of the screen (~315x120 from the 1920x1080 composition, the texture-blit
+        // shader): its alpha must keep the target's cleared 0 so the glyph/mask draws blended over it build the
+        // glyph-shaped alpha (blend eq MAX would otherwise keep a written 1 everywhere: on 16:10 / 4:3 tall layouts
+        // the prompt and boss-hint text backgrounds became a solid black rectangle instead of the soft shadow).
+        // PR #215 review: 541c3f is nn::ui2d's generic capture shader (also the save list's header, the minimap
+        // gauge discs, the map info box): restrict the alpha clear to the tall layout on 1.4.3, as resolve_band does
+        // (and pr->fi may be absent). On the tall layout this blit samples resolve_band's band capture of the scene
+        // (alpha 1), which is why only that path gets the opaque mask; 16:9 and wide layouts keep the shader intact.
+        bool no_alpha_copy = false;
+        if (g_cur_fs_hash == 0x541c3f6c644a6d2aull && pr->fi && pr->fi->ntex && st.rt.color[0]) {
+            extern float widescreen_factor(void);
+            extern bool widescreen_allowed(void);
+            extern bool widescreen_tall_shape(double shape);
+            float wsk = widescreen_factor();
+            bool tall153 = g_game_version == 143 && widescreen_allowed() && wsk < 0.999f && widescreen_tall_shape(wsk);
+            NvnTexture *tx = tall153 ? shader_texture_object(1, &pr->fi->tex[0]) : NULL;
+            no_alpha_copy = tx && vk_texture_scale_group(tx) == RS_OUT && vk_texture_scale_group(st.rt.color[0]) != RS_OUT;
+        }
         for (uint32_t i = 0; i < k.ncolor && i < 8; i++) {
             if (!st.rt.color[i] || k.color[i] == VK_FORMAT_UNDEFINED) continue;
             // Targets the fragment shader doesn't output keep their contents on Metal, but are undefined in Vulkan
             // (NVIDIA writes black): mask them. Foliage depth pre-passes left black silhouettes (user 2026-10-08).
             k.write_mask[i] = ((pr->fs_out_mask >> (i * 4)) & 0xF) ? (st.channel_mask >> (i * 4)) & 0xF : 0;
+            if (no_alpha_copy && i == 0) k.write_mask[0] &= ~0x8u;
             if (((st.color_state[0] >> i) & 1) && !rt_kind(rt_format(i))) {
                 k.blend_on |= (uint8_t)(1u << i);
                 memcpy(k.blend[i], st.blend[i], 8);
