@@ -36,6 +36,9 @@ static void status(const char *s) {
 
 // The panel's refresh period (s), 0 when unknown (S2NFG's too: device.c)
 double framegen_refresh_s(void) {
+    extern float vk_external_display_refresh(void);
+    float external_hz = vk_external_display_refresh();
+    if (external_hz > 1) return 1.0 / external_hz;
     const SDL_DisplayMode *m = SDL_GetCurrentDisplayMode(SDL_GetPrimaryDisplay());
     return m && m->refresh_rate > 1 ? 1.0 / m->refresh_rate : 0;
 }

@@ -8,6 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#include <pthread.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <jni.h>
+#include "present_retire.h"
+#include "target_mailbox.h"
 #include <sys/system_properties.h>
 #endif
 
@@ -28,6 +34,9 @@ VkG g_vk;
 static SDL_Window *window;
 static atomic_bool ui_ready;
 static VkDebugUtilsMessengerEXT messenger;
+#ifdef __ANDROID__
+static bool ext_maintenance_surface, khr_maintenance_surface, external_present_fences;
+#endif
 
 // Diagnostic byte search helper used on request (e.g. LARECOMP_FIND_HEX).
 static const void *rt_memmem(const void *data, size_t size, const void *pattern, size_t length) {
@@ -84,9 +93,35 @@ static void create_instance(void) {
 #endif
     Uint32 n_sdl = 0;
     const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
-    const char *ext[16];
+    const char *ext[24];
     uint32_t n_ext = 0;
     for (Uint32 i = 0; i < n_sdl && n_ext < 14; i++) ext[n_ext++] = sdl_ext[i];
+#ifdef __ANDROID__
+    // Present fences are optional and used only for external output retirement.
+    uint32_t ni = 0;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL) == VK_SUCCESS && ni) {
+        VkExtensionProperties *avail = calloc(ni, sizeof *avail);
+        if (avail && vkEnumerateInstanceExtensionProperties(NULL, &ni, avail) == VK_SUCCESS) {
+            bool caps2 = false;
+            for (uint32_t i = 0; i < ni; i++) {
+                const char *n = avail[i].extensionName;
+                if (!strcmp(n, "VK_KHR_get_surface_capabilities2")) caps2 = true;
+                if (!strcmp(n, "VK_KHR_surface_maintenance1")) khr_maintenance_surface = true;
+                if (!strcmp(n, "VK_EXT_surface_maintenance1")) ext_maintenance_surface = true;
+            }
+            khr_maintenance_surface &= caps2;
+            ext_maintenance_surface &= caps2;
+            if (khr_maintenance_surface || ext_maintenance_surface) {
+                bool listed_caps2 = false;
+                for (uint32_t i = 0; i < n_ext; ++i) if (!strcmp(ext[i], "VK_KHR_get_surface_capabilities2")) listed_caps2 = true;
+                if (!listed_caps2) ext[n_ext++] = "VK_KHR_get_surface_capabilities2";
+                if (khr_maintenance_surface) ext[n_ext++] = "VK_KHR_surface_maintenance1";
+                if (ext_maintenance_surface) ext[n_ext++] = "VK_EXT_surface_maintenance1";
+            }
+        }
+        free(avail);
+    }
+#endif
     bool validate = getenv("LARECOMP_VK_VALIDATION") != NULL;
     if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -103,6 +138,16 @@ static void create_instance(void) {
         validate = false;
         r = vkCreateInstance(&ci, NULL, &g_vk.inst);
     }
+#ifdef __ANDROID__
+    if (r != VK_SUCCESS && (khr_maintenance_surface || ext_maintenance_surface)) {
+        // Do not make ordinary Android start-up depend on the optional extension.
+        khr_maintenance_surface = ext_maintenance_surface = false;
+        ci.enabledExtensionCount = n_sdl < 14 ? n_sdl : 14;
+        ci.enabledLayerCount = 0;
+        validate = false;
+        r = vkCreateInstance(&ci, NULL, &g_vk.inst);
+    }
+#endif
     if (r != VK_SUCCESS) FATAL("vkCreateInstance: %d (is a Vulkan 1.3 driver installed?)\n", r);
 #ifdef __ANDROID__
     volkLoadInstance(g_vk.inst);
@@ -707,6 +752,8 @@ static void create_device(void) {
         ext[n_ext++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);  // (below: dynamic vertex input)
+    const char *present_ext = vk_pr_pick_extension(true, true, true, khr_maintenance_surface,
+        ext_maintenance_surface, true, ep, ne);
 #endif
     free(ep);
 
@@ -1027,6 +1074,19 @@ static void create_device(void) {
         vids.pNext = f.pNext;
         f.pNext = &vids;
     }
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT ext_maintenance = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+    if (present_ext) {
+        VkPhysicalDeviceFeatures2 mq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &ext_maintenance};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &mq);
+        if (!ext_maintenance.swapchainMaintenance1) present_ext = NULL;
+    }
+    if (present_ext && n_ext < sizeof ext / sizeof ext[0]) {
+        ext[n_ext++] = present_ext;
+        ext_maintenance.pNext = f.pNext;
+        f.pNext = &ext_maintenance;
+        external_present_fences = true;
+    }
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -1039,7 +1099,16 @@ static void create_device(void) {
     extern void vk_gpu_floor_before(bool turnip), vk_gpu_floor_after(void);  // (gpu_floor.c: the KGSL clock floor)
     vk_gpu_floor_before(g_vk.is_turnip);
 #endif
-    VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
+    VkResult device_result = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev);
+#ifdef __ANDROID__
+    if (device_result != VK_SUCCESS && external_present_fences) {
+        external_present_fences = false;
+        f.pNext = ext_maintenance.pNext;
+        --di.enabledExtensionCount;
+        device_result = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev);
+    }
+#endif
+    VK_CHECK(device_result);
     vk_fp_put(fpcr);
 #ifdef __ANDROID__
     vk_gpu_floor_after();
@@ -1160,6 +1229,10 @@ static VkPresentModeKHR present_mode(void) {
 }
 
 #ifdef __ANDROID__
+static bool external_active(void);
+static float external_refresh(void);
+static void external_output_update(void);
+static void external_output_fail(const char *why);
 // Pre-rotation (default on Mali; LARECOMP_PREROTATE=0 / 1): the surface is the panel's portrait one turned a quarter (transform 90 /
 // 270), and an unturned landscape swapchain is turned by the compositor - on the Pixel 9 Pro as GPU (CLIENT)
 // composition every frame, the display hardware not taking it. With it the window images are portrait, made with that
@@ -1355,6 +1428,11 @@ static void create_swapchain(void) {
 static void recreate_swapchain(void) {
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_SWAPCHAIN, 0);  // (freeze watchdog: vkDeviceWaitIdle waits for all the GPU's work)
+    if (external_active()) {
+        external_output_fail("swapchain recreation requested");
+        vk_wd_leave(wd_mark);
+        return;
+    }
 #endif
     vkDeviceWaitIdle(g_vk.dev);
     create_swapchain();
@@ -1423,6 +1501,7 @@ static void android_frame_rate(struct ANativeWindow *aw) {
 }
 
 static bool android_surface_ready(void) {  // false: no window to draw into now
+    if (external_active()) return !surface_lost && g_vk.swapchain;
     struct ANativeWindow *aw = android_window();
     if (!aw) { surface_lost = true; return false; }
     android_frame_rate(aw);
@@ -1474,6 +1553,7 @@ typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
 static Frame cur_frame;
 #ifdef __ANDROID__
 static void late_flush(void);
+#include "external_output.inc"
 #endif
 
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
@@ -1482,19 +1562,26 @@ bool vk_frame_begin(const float clear[4]) {
     cur_frame.ok = false;
 #ifdef __ANDROID__
     late_flush();
+    if (external_active() && !external_current()) {
+        if (external_game_present) return false;
+        external_output_update();
+    }
 #endif
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
+#ifdef __ANDROID__
+    if (external_active()) { w = g_vk.sc_extent.width; h = g_vk.sc_extent.height; }
+#endif
     if (!w || !h) return false;  // minimised
 #ifdef __ANDROID__
     if (!android_surface_ready()) return false;
 #endif
 #ifdef __ANDROID__
     int sw = w, sh = h;
-    swap_size(&sw, &sh);  // (LARECOMP_SWAP_H: the window images' own size)
+    if (!external_active()) swap_size(&sw, &sh);  // (out_display / LARECOMP_SWAP_H: the window images' own size)
     static bool b_was;
     bool b_flip = false;
-    if (swap_ab()) { bool b = swap_b_now(); b_flip = b != b_was; b_was = b; }
+    if (!external_active() && swap_ab()) { bool b = swap_b_now(); b_flip = b != b_was; b_was = b; }
 #else
     int sw = w, sh = h;
     bool b_flip = false;
@@ -1519,13 +1606,21 @@ bool vk_frame_begin(const float clear[4]) {
     // At most a second for a window image: with no limit a compositor that kept every buffer held the game's frame there
     // until the app went to the background (the surface's loss ends the wait) - TOTK froze until another window came
     // in front and back (2026-10-25). Then the swapchain is made again, as that trip does; still none: no frame now.
-    const uint64_t acquire_ns = 1000000000ull;
+    const uint64_t acquire_ns =
+#ifdef __ANDROID__
+        external_active() ? 30000000ull :
+#endif
+        1000000000ull;
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_ACQUIRE, 0);  // (freeze watchdog)
 #endif
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, acquire_ns, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
 #ifdef __ANDROID__
     vk_wd_leave(wd_mark);
+    if (external_active() && r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        external_acquire_error(r);
+        return false;  // no acquired image. Do not recreate or touch tablet semaphores here.
+    }
 #endif
     if (r == VK_TIMEOUT || r == VK_NOT_READY) {
         static int nstuck;
@@ -1551,6 +1646,9 @@ bool vk_frame_begin(const float clear[4]) {
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { LOG("[vk] acquire failed: %d\n", r); return false; }
     cur_frame.acquired = acquire_sem[slot];
     slot_seq[slot] = vk_pending_seq();
+#ifdef __ANDROID__
+    if (external_active() && !external_acquired(cur_frame.image, cur_frame.acquired)) return false;
+#endif
     VkCommandBuffer cb = vk_cmd();
     image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
@@ -1565,6 +1663,9 @@ bool vk_frame_begin(const float clear[4]) {
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     cur_frame.ok = true;
+#ifdef __ANDROID__
+    if (external_active()) external_frame_valid = true;
+#endif
     return true;
 }
 
@@ -1723,19 +1824,30 @@ void vk_frame_end(const char *shot_path) {
     } else
 #endif
     image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    if (!done_sem[img]) done_sem[img] = binary_semaphore();
+    VkSemaphore present_done;
+#ifdef __ANDROID__
+    if (external_active() && external_present_fences) present_done = external_done();
+    else
+#endif
+    { if (!done_sem[img]) done_sem[img] = binary_semaphore(); present_done = done_sem[img]; }
     uint64_t seq = vk_pending_seq();
-    vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+    vk_submit_extra(cur_frame.acquired, present_done, VK_NULL_HANDLE);
 #ifdef __ANDROID__
     uint64_t hold = g_present_late;
     g_present_late = 0;
-    if (hold && late_give(img, hold)) { cur_frame.ok = false; return; }
+    if (hold && !external_active() && late_give(img, hold)) { cur_frame.ok = false; return; }
+    if (hold && external_active()) plat_sleep_until_ns(plat_now_ns() + hold);
     last_present_seq = seq;
 #endif
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &present_done,
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
 #ifdef __ANDROID__
     uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
+    VkSwapchainPresentFenceInfoEXT ext_fence;
+    if (external_active() && external_present_fences) {
+        ext_fence = vk_pr_present_info(&pi, external_fence());
+        pi.pNext = &ext_fence;
+    }
 #endif
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_R_QUEUE_PRESENT, seq);  // (freeze watchdog)
@@ -1749,7 +1861,8 @@ void vk_frame_end(const char *shot_path) {
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) g_presented_images++;
 #ifdef __ANDROID__
     if (trace_start) vk_timing_trace_wait(VK_TIMING_PRESENT, SDL_GetTicksNS() - trace_start);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
+    if (external_active()) external_presented(img, r, seq);
+    else if (r == VK_ERROR_OUT_OF_DATE_KHR) recreate_swapchain();  // (SUBOPTIMAL: every frame of an unrotated swapchain)
     else if (r == VK_ERROR_SURFACE_LOST_KHR) surface_lost = true;
 #else
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
@@ -1855,6 +1968,9 @@ void backend_represent(void) {
 
 #ifdef __ANDROID__
 void vk_present_now(NvnTexture *t) {  // (the window's half of backend_present)
+    late_flush();
+    external_output_update();
+    external_game_present = true;
 #else
 void backend_present(NvnTexture *t) {
 #endif
@@ -1876,6 +1992,12 @@ void backend_present(NvnTexture *t) {
     // frame's commands now, each shown on its own window image ahead of the game's - drawn as the game's is (the same
     // layout and upscaling, the overlay as last drawn: menu_render_again) - held for an equal share of the game's frame
     // interval (FIFO shows each at least a refresh)
+    static uint64_t last_output_epoch;
+    if (last_output_epoch != external_epoch) {
+        last_output_epoch = external_epoch;
+        memset(g_fg_layout, 0, sizeof g_fg_layout);
+        g_present_late = 0;
+    }
     TexBackend *after = NULL;
     uint64_t after_hold = 0;
     late_flush();
@@ -1944,6 +2066,7 @@ void backend_present(NvnTexture *t) {
         // into the smaller window images)
         int win_w = 0, win_h = 0;
         SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+        if (external_active()) { win_w = (int)dw; win_h = (int)dh; }
         double swap_k = win_h > 0 && dh < win_h ? dh / win_h : 1;
         output_scale(swap_k < 1 ? win_w : dw, swap_k < 1 ? win_h : dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, gpu_ms, &os);
         if (swap_k < 1) os.vx *= swap_k, os.vy *= swap_k, os.vw *= swap_k, os.vh *= swap_k;
@@ -2041,6 +2164,7 @@ void backend_present(NvnTexture *t) {
 #endif
     g_frame_counter++;
 #ifdef __ANDROID__
+    external_game_present = false;
     vk_timing_trace_frame(total_frames);
     if (!vk_async_on()) present_game_half();  // (same place as before; LARECOMP_VK_ASYNC: on the game's thread)
 #else
@@ -2434,6 +2558,7 @@ bool vk_inplace_auto(void) { return vk_adreno_7xx_8xx(g_vk.props.deviceName) || 
 static int between_for(float hz) { return hz > 110 ? 40 : hz > 80 ? 45 : hz > 50 ? 30 : 45; }
 
 int vk_between_fps(void) {
+    if (external_active()) return between_for(external_refresh());
     static int fps = 45;
     static uint64_t next;
     uint64_t now = SDL_GetTicksNS();
@@ -2453,6 +2578,7 @@ int vk_between_fps(void) {
 // to 30 and never asked. The frame rate itself still follows the screen's rate (vk_between_fps): 30 until the system
 // switches, and on a system that won't. (from BOTWRecomp 8964997)
 int vk_between_target(void) {
+    if (external_active()) return between_for(external_refresh());
     static int fps;
     if (!fps) {
         extern float plat_max_refresh_hz(void);
@@ -2466,6 +2592,10 @@ int vk_between_target(void) {
 // Frame rate Unlocked (5): the fastest refresh the screen offers, at most 120 and at least 60 (60 when unknown);
 // LARECOMP_UNLOCKED_FPS=<30-240> over it. The window asks for that rate (android_frame_rate) so HyperOS leaves 60 Hz.
 int vk_unlocked_fps(void) {
+    if (external_active() && !getenv("LARECOMP_UNLOCKED_FPS")) {
+        float hz = external_refresh();
+        return hz > 119 ? 120 : hz > 60 ? (int)(hz + 0.5f) : 60;
+    }
     static int fps;
     if (!fps) {
         const char *e = getenv("LARECOMP_UNLOCKED_FPS");
@@ -2844,6 +2974,12 @@ void backend_clear_window(void) {
     static const float black[4] = {0, 0, 0, 1};
 #ifdef __ANDROID__
     vk_async_drain();
+    late_flush();
+    // The game is down on every in-place reboot, not just the Quit menu.
+    if (external_active() || vk_external_output_state() >= 2) {
+        vk_external_output_request(false);
+        external_output_update();
+    }
 #endif
     if (g_vk.dev && vk_frame_begin(black)) vk_frame_end(NULL);
 }
