@@ -54,6 +54,7 @@ typedef struct {
                               // keys hash as before)
     uint8_t perf;             // MW_PERF_*: translator switches from MHGU's gu-native (1df350c1; in the padding too: 0
                               // hashes as before)
+    bool revz;                // emit Vulkan reversed-depth specialization
 } ShaderKey;
 // ShaderKey.perf (gu-native, khorne-hub, 1df350c1 - measured on a Mali-G57: the main pass 18% faster with all three):
 // NMINMAX fmin / fmax / saturate as GLSL.std.450 NMin / NMax / NClamp (one instruction each, NaN rules kept); IPA a
@@ -64,7 +65,7 @@ enum { MW_PERF_NMINMAX = 1, MW_PERF_IPA = 2, MW_PERF_VSTRIM = 4 };
 typedef struct {
     uint32_t handle_offset;  // byte offset of the texture handle in the bound texture cbuf
     uint8_t type;            // TEXTYPE_*
-    bool shadow, is_array, is_image, bindless;
+    bool shadow, is_array, is_image, bindless, sampled;
     uint32_t bindless_cbuf, bindless_offset;
 } ShaderTexture;
 
@@ -80,6 +81,7 @@ typedef struct {
     uint32_t attr_mask;     // vertex: input attributes; fragment: input varyings
     uint32_t out_mask;      // vertex: output varyings; fragment: render targets written
     bool writes_depth, uses_discard, writes_point_size;
+    bool reads_frag_z;
     bool writes_layer;      // vertex: stores the layer or viewport index (attr 0x64 / 0x68) - dropped: a layered draw lands in one slice
     bool uses_gmem;         // global memory access: bind the guest heap at GMEM_BUFFER_INDEX
     bool uses_gmem_map;     // (GLSL compute only) gmem loads look their address up in GMap (uniform, binding

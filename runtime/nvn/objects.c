@@ -1,3 +1,4 @@
+#include "nvn_pool_table.h"
 // NVN objects, builders, and state objects (everything except command recording).
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -492,6 +493,16 @@ NVN(nvnEventGetMemoryOffset) { RET(G(uint64_t, A(0), 16)); }
 
 // ================================================================== memory pools
 // Builder: device@0 flags@8 storage@0x10 size@0x18
+static NvnPoolTable g_nvn_pool_table = NVN_POOL_TABLE_INIT;
+
+uint32_t nvn_pool_flags_at_gen(uint64_t addr, uint64_t size, uint32_t *gen_out) {
+    return nvn_pool_table_flags_at(&g_nvn_pool_table, addr, size, gen_out);
+}
+uint32_t nvn_pool_table_generation(void) {
+    return atomic_load_explicit(&g_nvn_pool_table.gen, memory_order_acquire);
+}
+RT_ON_RESET(nvn_pool_table_reset) { nvn_pool_table_clear(&g_nvn_pool_table); }
+
 NVN(nvnMemoryPoolBuilderSetDevice) { G(uint64_t, A(0), 0) = A(1); }
 NVN(nvnMemoryPoolBuilderSetDefaults) { memset(AP(0), 0, 0x20); G(uint32_t, A(0), 8) = 0x9; }
 NVN(nvnMemoryPoolBuilderSetFlags) { G(uint32_t, A(0), 8) = (uint32_t)A(1); }
@@ -508,6 +519,7 @@ NVN(nvnMemoryPoolInitialize) {
     p->flags = G(uint32_t, A(1), 8);
     if (ENV("LARECOMP_LOG_POOLS"))
         LOG("[nvn] pool %llx storage=%llx size=%llx flags=%x\n", A(0), p->storage, p->size, p->flags);
+    nvn_pool_table_upsert(&g_nvn_pool_table, p, p->storage, p->size, p->flags);
     SET_HOST(A(0), p);
     RET(1);
 }
@@ -515,6 +527,7 @@ NVN(nvnMemoryPoolFinalize) {
     extern void vk_wb_forget(uint64_t lo, uint64_t hi) __attribute__((weak));  // (vulkan/exec.c: its queued write-backs)
     NvnPool *p = HOST(NvnPool, A(0));
     if (p && vk_wb_forget) vk_wb_forget(p->storage, p->storage + p->size);
+    nvn_pool_table_remove(&g_nvn_pool_table, p);
     free(p);
     SET_HOST(A(0), 0);
 }
@@ -556,6 +569,7 @@ NVN(nvnMemoryPoolMapVirtual) {
         return;
     }
     dst->storage = base;
+    nvn_pool_table_upsert(&g_nvn_pool_table, dst, dst->storage, dst->size, dst->flags);
     if (ENV("LARECOMP_LOG_POOLS"))
         LOG("[nvn] MapVirtual %llx: %llx bytes aliased at %llx\n", A(0), covered, base);
     RET(1);
