@@ -305,6 +305,10 @@ bool menu_handle_event(const SDL_Event *e) {
     }
 }
 
+#ifdef __ANDROID__
+extern "C" bool vk_external_output_active(void);
+#endif
+
 void menu_apply_window_requests(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     g_pixel_density = SDL_GetWindowPixelDensity(w);
@@ -317,6 +321,10 @@ void menu_apply_window_requests(void *win) {
         SDL_Rect safe;
         int ww = 0, wh = 0;
         SDL_GetWindowSize(w, &ww, &wh);
+#ifdef __ANDROID__
+        if (vk_external_output_active()) ui::set_insets(0, 0, 0, 0);
+        else
+#endif
         if (ww > 0 && wh > 0 && SDL_GetWindowSafeArea(w, &safe))
             ui::set_insets((float)safe.x / ww, (float)safe.y / wh, (float)(ww - safe.x - safe.w) / ww,
                            (float)(wh - safe.y - safe.h) / wh);
@@ -587,11 +595,28 @@ extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
 extern "C" bool vk_present_scaled(void);  // (vulkan/exec.c: the last present scaled the final image up - Scaling filter)
 
-static void tab_display(void) {
+#ifdef __ANDROID__
+extern "C" int vk_external_output_state(void);
+extern "C" void vk_external_output_request(bool selected);
+#endif
+static void tab_display(bool in_game) {
     float scale = ImGui::GetFontSize() / 34;
     opt_begin("##video", scale);
     opt_page("Video", "Adjust the picture and the performance on your device.");
     opt_section("Display");
+#ifdef __ANDROID__
+    if (in_game) {
+        int state = vk_external_output_state();
+        int output = state >= 2 ? 1 : 0;
+        static const char *screens[] = {"Tablet / system mirroring", "External display (experimental)"};
+        if (state != 0 && opt_choice("Video output", &output, screens, 2, 0,
+            "Switches the game to a separate 16:9 display. Start the game in Original 16:9 for correct HUD. The local window dims after the first external frame. "
+            "Use the controller to switch back, or disconnect the display. On drivers without present fences, repeated switches may require restarting the app."))
+            vk_external_output_request(output == 1);
+    }
+#else
+    (void)in_game;
+#endif
     const char *aspects[] = {"Unlocked", "Original 16:9", "Stretched"};
     opt_choice("Aspect ratio", &g_settings.aspect, aspects, 3, ASPECT_UNLOCKED,
                "Unlocked: the view widens to fill screens wider than 16:9, and with game version 1.4.3 it also fills "
@@ -1261,7 +1286,7 @@ extern "C" void mods_tab_draw(float scale);  // ui/mods_tab.mm
 static void settings_page(int id, float scale, bool in_game, void (*prelaunch)(float)) {
     switch (id) {
     case -1: prelaunch(scale); break;
-    case 0: tab_display(); break;
+    case 0: tab_display(in_game); break;
     case 1: tab_audio(); break;
     case 8: tab_about(); break;
     case 9: tab_quit(scale, in_game); break;
@@ -1601,7 +1626,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     bool open = g_open.load();
     bool kbd = g_kbd.load() == 1;
 #ifdef __ANDROID__
-    bool touch = touch_controls_visible();
+    bool touch = !vk_external_output_active() && touch_controls_visible();
 #else
     bool touch = false;
 #endif
@@ -1671,7 +1696,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #endif
 
 #ifdef __ANDROID__
-    {   // (on top of the game, under the menu: hidden while it is open)
+    if (!vk_external_output_active()) { // no touchscreen controls on the independent game display
         touch_controls_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     }
 #endif

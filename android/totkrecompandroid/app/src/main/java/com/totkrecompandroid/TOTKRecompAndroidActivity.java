@@ -93,6 +93,89 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
 
     // (vulkan/npu_client.c, by JNI) the NPU helper's process, started when S2NSR or S2NFG is first used
     public void startNpuHelper() { S2nsr.start(this); }
+    private com.totkrecompandroid.display.ExternalDisplaySession externalDisplay;
+    private int externalDisplayId = android.view.Display.INVALID_DISPLAY;
+    private boolean externalRequested;
+    private static native void nativeExternalAvailable(boolean available);
+    private static native void nativeExternalSurface(long generation, android.view.Surface surface, int width, int height, float refresh);
+    private static native void nativeExternalLost(long generation);
+    private static native void nativeExternalRequestState(boolean requested);
+
+    // Called by the render thread. UI remains on the activity; the non-focusable
+    // Presentation supplies only the external rendering surface.
+    public static void selectExternalDisplay(boolean select) {
+        TOTKRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            if (a.externalDisplay == null || !select || !a.hasWindowFocus()
+                    || a.externalDisplayId == android.view.Display.INVALID_DISPLAY) {
+                a.stopExternalDisplay();
+                return;
+            }
+            a.externalRequested = true;
+            nativeExternalRequestState(true);
+            a.externalDisplay.select(a.externalDisplayId);
+        });
+    }
+
+    public static void externalFrame(long generation, boolean success) {
+        TOTKRecompAndroidActivity a = self;
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            if (a.externalDisplay == null || !a.externalRequested || !a.externalDisplay.isCurrent(generation)) return;
+            if (success) a.externalDisplay.firstFrame(generation);
+            else {
+                a.stopExternalDisplay();
+                android.widget.Toast.makeText(a, "External display failed. Using tablet output.", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void stopExternalDisplay() {
+        externalRequested = false;
+        if (externalDisplay != null) {
+            nativeExternalRequestState(false);
+            externalDisplay.stop(null);
+        }
+    }
+
+    private void initExternalDisplay() {
+        // SDLActivity owns the FrameLayout that contains its SurfaceView. Do not
+        // hide/destroy that SurfaceView; it is the live fallback render target.
+        android.view.View content = findViewById(android.R.id.content);
+        if (!(content instanceof android.widget.FrameLayout)) return;
+        externalDisplay = new com.totkrecompandroid.display.ExternalDisplaySession(
+            this, (android.widget.FrameLayout)content,
+            new com.totkrecompandroid.display.ExternalDisplaySession.Callbacks() {
+                @Override public void destinationsChanged(java.util.List<android.view.Display> displays) {
+                    externalDisplayId = displays.isEmpty() ? android.view.Display.INVALID_DISPLAY : displays.get(0).getDisplayId();
+                    nativeExternalAvailable(externalDisplayId != android.view.Display.INVALID_DISPLAY);
+                }
+                @Override public void surfaceReady(long generation, android.view.Surface surface, int width, int height) {
+                    if (!externalRequested || !hasWindowFocus()) { stopExternalDisplay(); return; }
+                    android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)getSystemService(DISPLAY_SERVICE);
+                    android.view.Display target = dm.getDisplay(externalDisplayId);
+                    nativeExternalSurface(generation, surface, width, height, target != null ? target.getRefreshRate() : 0);
+                }
+                @Override public void surfaceLost(long generation) {
+                    nativeExternalLost(generation);
+                    externalRequested = false;
+                    nativeExternalRequestState(false);
+                }
+                @Override public void status(String message) {
+                    Log.i(TAG, message);
+                    android.widget.Toast.makeText(TOTKRecompAndroidActivity.this, message, android.widget.Toast.LENGTH_LONG).show();
+                    externalRequested = false;
+                    nativeExternalRequestState(false);
+                }
+                @Override public void setupState(String state) { Log.i(TAG, "[external] " + state); }
+                @Override public void returnToTabletRequested() {
+                    externalRequested = false;
+                    nativeExternalRequestState(false);
+                }
+            });
+        externalDisplay.startObserving();
+    }
 
     @Override
     protected String[] getLibraries() {
@@ -153,6 +236,7 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        initExternalDisplay();
     }
 
     @Override
@@ -163,8 +247,25 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
+        stopExternalDisplay();
         stats.removeCallbacks(report);
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopExternalDisplay();
+        if (externalDisplay != null) {
+            externalDisplay.stopObserving();
+            nativeExternalAvailable(false);
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && externalRequested) stopExternalDisplay();
     }
 
     // Battery temperature, charge and power draw, and Android's thermal state (runtime/platform/android.c).
