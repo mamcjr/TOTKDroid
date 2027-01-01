@@ -24,6 +24,7 @@
 #include "shaders.h"
 #include "glsl_input_att.h"
 #include "shader_meta_cache.h"
+#include "upsample_policy.h"
 #include "vk.h"
 #include "s2nfg.h"
 #include "s2nsr.h"
@@ -4303,8 +4304,8 @@ typedef struct {
     uint32_t fs_out_mask;  // fi->out_mask: the render targets the fragment shader writes (read by every draw; in
                            // ShaderInfo it sits 1.4 KB in, past the 64 textures - a cache miss each draw, ~7% of the
                            // render thread on the POCO F7 Ultra: draw_writes)
-    uint8_t fs_gather;  // (up_fix) the fragment stage's first gathered texture: 0 not looked yet, 1 none, 2 + its slot
-                        // (set when the program is made: from the GLSL, or from its .smeta file - which has no GLSL)
+    uint64_t fs_gather_mask;  // (up_fix) bitmask of all fragment textureGather slots (set 1, binding 32 + slot)
+    uint8_t fs_gather;  // (up_fix) legacy first gathered texture (.smeta): 0 not looked yet, 1 none, 2 + its slot
     _Atomic int state;  // 0 building, 1 ready, 2 failed
     _Atomic int urgent; // 1: a draw waits on this program (its jobs go to the head of the queues; BOTWRecomp e8fac0f)
     uint32_t bump_frame;   // (prog_bump) the frame its queued job last moved to the queue head
@@ -4408,6 +4409,13 @@ static void compile_program_from_spirv(Prog *p, uint32_t *sv, size_t nv, uint32_
 #endif
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
+    if (!p->fs_gather_mask && sf && nf) {
+        p->fs_gather_mask = up_gather_mask_from_spirv(sf, nf);
+        if (p->fi && p->fi->ntex > 0 && p->fi->ntex < 64)
+            p->fs_gather_mask &= (1ull << p->fi->ntex) - 1ull;
+    }
+    if (!p->fs_gather)
+        p->fs_gather = p->fs_gather_mask ? (uint8_t)(2 + __builtin_ctzll(p->fs_gather_mask)) : 1;
     p->vs = vk_module(sv, nv);
     p->fs = vk_module(sf, nf);
     free(sv);
@@ -4721,10 +4729,9 @@ static void translate_program(void *arg) {
     }
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
-    {   // the fragment stage's first gathered texture now (up_fix; was looked up at the first scaled draw): the .smeta file keeps it, the GLSL isn't there then
-        const char *g = strstr(p->fi->msl, "textureGather(t");
-        int slot = g ? atoi(g + 15) : -1;
-        p->fs_gather = slot >= 0 && slot < p->fi->ntex && slot < 64 ? (uint8_t)(2 + slot) : 1;
+    {   // all fragment textureGather slots (up_fix): .smeta keeps the legacy first slot, and compile_program_from_spirv recovers the full mask from SPIR-V
+        p->fs_gather_mask = up_gather_mask_from_glsl(p->fi->msl, p->fi->ntex);
+        p->fs_gather = p->fs_gather_mask ? (uint8_t)(2 + __builtin_ctzll(p->fs_gather_mask)) : 1;
     }
     if (p->fetch_n) {  // (LARECOMP_FEEDBACK_INPUT_ATT: the variant - those textures read as input attachments; refused: the draws keep the pass end)
         char why[200];
@@ -6653,54 +6660,54 @@ static struct { uint32_t m[4], rows[64][4]; } cbw_patch[2];
 // target's size times 1/4 .. 4 becomes that size times the gathered texture's own scale, and a fragment constant pair
 // (1/w, 1/h) of the gathered texture's size its allocated texel. At the game's own size nothing changes.
 // LARECOMP_NO_UPSAMPLE_FIX=1: as before.
-static struct { uint32_t gw, gh; float sx, sy; uint32_t tw, th, aw, ah; } up_fix;  // (the draw in progress; sx 0: not one)
+static UpFixParams up_fix;  // (the draw in progress; sx 0: not one)
 
 static bool up_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the vertex stage's texel grid
     const float *g = (const float *)(uintptr_t)addr;
     static float buf[0x10000 / 4];
     static int nlog;
-    bool found = false;
     uint64_t nw = (size < sizeof buf ? size : sizeof buf) / 4;
-    for (uint64_t i = 0; i + 3 < nw; i += 4) {  // (a vec4: 16-byte aligned)
-        float w = g[i], h = g[i + 1];
-        if (!(w >= 16 && h >= 16) || fabsf(w * g[i + 2] - 1) > 1e-5f || fabsf(h * g[i + 3] - 1) > 1e-5f) continue;
-        bool match = false;
-        for (int k = -2; k <= 2 && !match; k++) {
-            float f = k < 0 ? 1.0f / (float)(1 << -k) : (float)(1 << k);
-            match = w == (float)up_fix.gw * f && h == (float)up_fix.gh * f;
-        }
-        if (!match) continue;
-        if (!found) memcpy(buf, g, nw * 4);
-        found = true;
-        buf[i] = w * up_fix.sx, buf[i + 1] = h * up_fix.sy;
-        buf[i + 2] = g[i + 2] / up_fix.sx, buf[i + 3] = g[i + 3] / up_fix.sy;
-        if (nlog < 4) {
-            nlog++;
-            LOG("[upsample] %ux%u target at %.2fx%.2f: texel grid %gx%g -> %gx%g (vertex constant buffer row %llu)\n", up_fix.gw,
-                up_fix.gh, up_fix.sx, up_fix.sy, w, h, buf[i], buf[i + 1], (unsigned long long)(i / 4));
-        }
+    uint32_t ngrid = 0;
+    uint64_t frow = 0;
+    if (!up_patch_vs_cbuf(g, buf, nw, &up_fix, &ngrid, &frow)) return false;
+    if (nlog < 8) {
+        nlog++;
+        uint64_t i = frow * 4;
+        LOG("[upsample] %ux%u target at %.2fx%.2f: texel grid %gx%g -> %gx%g (vertex constant buffer row %llu, %u rows)\n",
+            up_fix.gw, up_fix.gh, up_fix.sx, up_fix.sy, g[i], g[i + 1], buf[i], buf[i + 1],
+            (unsigned long long)frow, ngrid);
     }
-    if (found) *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
-    return found;
+    *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
+    return true;
 }
 
-static bool up_patch_frag(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the fragment stage's step
-    if (!up_fix.tw || !up_fix.th || (up_fix.tw == up_fix.aw && up_fix.th == up_fix.ah)) return false;
+static bool up_patch_frag(int k, uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {  // the fragment stage's grid & step
     const float *g = (const float *)(uintptr_t)addr;
-    float tx = 1.0f / (float)up_fix.tw, ty = 1.0f / (float)up_fix.th;
     static float buf[0x10000 / 4];
-    static int nlog;
-    bool found = false;
     uint64_t nw = (size < sizeof buf ? size : sizeof buf) / 4;
-    for (uint64_t i = 0; i + 1 < nw; i += 2) {  // (a vec2: 8-byte aligned)
-        if (fabsf(g[i] - tx) > tx * 1e-5f || fabsf(g[i + 1] - ty) > ty * 1e-5f) continue;
-        if (!found) memcpy(buf, g, nw * 4);
-        found = true;
-        buf[i] = 1.0f / (float)up_fix.aw, buf[i + 1] = 1.0f / (float)up_fix.ah;
-        if (nlog < 4) {
-            nlog++;
-            LOG("[upsample] %ux%u texture at %ux%u: fragment texel size %g %g -> %g %g (word %llu)\n", up_fix.tw, up_fix.th,
-                up_fix.aw, up_fix.ah, tx, ty, buf[i], buf[i + 1], (unsigned long long)i);
+    bool grid = up_frag_grid_shader(g_cur_fs_hash);
+    uint32_t ngrid = 0, npair = 0;
+    uint64_t frow = 0, fword = 0;
+    bool found = up_patch_fs_cbuf(g, buf, nw, &up_fix, grid, &ngrid, &npair, &frow, &fword);
+    // Each shader once per constant buffer: what was patched - or, for one not on up_frag_grid_shader's list, the grid row
+    // it has and keeps
+    static uint64_t told[64];
+    static int ntold;
+    uint64_t key = g_cur_fs_hash * 32 + (uint64_t)k;
+    bool seen = ntold >= 64;
+    for (int i = 0; i < ntold && !seen; i++) seen = told[i] == key;
+    if (!seen) {
+        uint64_t row = frow;
+        bool kept = false;
+        for (uint64_t i = 0; !grid && !kept && i + 3 < nw; i += 4)
+            if (up_grid_row_matches(&g[i], up_fix.gw, up_fix.gh)) kept = true, row = i / 4;
+        if (found || kept) {
+            told[ntold++] = key;
+            LOG("[upsample] fs %016llx (code %llx) cb%d, %ux%u target at %.2fx%.2f, gathers %ux%u: %u grid rows patched, %u texel "
+                "sizes%s (row %llu: %gx%g)\n", (unsigned long long)g_cur_fs_hash,
+                (unsigned long long)st.program->stages[1].code_addr, k - 3, up_fix.gw, up_fix.gh, up_fix.sx, up_fix.sy, up_fix.tw,
+                up_fix.th, ngrid, npair, kept ? "; a grid row left as it is, not on the list" : "",
+                (unsigned long long)(ngrid || kept ? row : fword / 4), ngrid || kept ? g[row * 4] : 0, ngrid || kept ? g[row * 4 + 1] : 0);
         }
     }
     if (found) *out = ubo_span(vk_transient_copy(buf, nw * 4, 256), nw * 4);
@@ -6947,7 +6954,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     }
     if (up_fix.sx > 0 && (stage == 0 || stage == 1)) {  // (a scaled scene's half-size upsample: up_fix - before the
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
-        if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
+        if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(k, r.addr, size, &d)) return d;
     }
 #ifdef __ANDROID__
     {
@@ -12085,14 +12092,34 @@ static void draw_(CmdRec *r, bool indexed) {
         static int off = -1;
         if (off < 0) off = getenv("LARECOMP_NO_UPSAMPLE_FIX") != NULL;
         bool scaled = !off && st.rt.ncolor && st.rt.color[0] && (pass_sx > 1.001f || pass_sy > 1.001f);
-        if (scaled && !pr->fs_gather) {  // (the first gathered texture's slot, from the translated source: 2 + slot)
-            const char *p = pr->fi->msl ? strstr(pr->fi->msl, "textureGather(t") : NULL;
-            int slot = p ? atoi(p + 15) : -1;
-            pr->fs_gather = slot >= 0 && slot < pr->fi->ntex && slot < 64 ? (uint8_t)(2 + slot) : 1;
+        uint64_t gmask = 0;
+        if (scaled) {
+            gmask = pr->fs_gather_mask;
+            if (!gmask && pr->fi->msl && !pr->fs_gather) {
+                gmask = up_gather_mask_from_glsl(pr->fi->msl, pr->fi->ntex);
+                pr->fs_gather_mask = gmask;
+                pr->fs_gather = gmask ? (uint8_t)(2 + __builtin_ctzll(gmask)) : 1;
+            } else if (!gmask && pr->fs_gather >= 2) {
+                int s = pr->fs_gather - 2;
+                if (s >= 0 && s < pr->fi->ntex && s < 64) gmask = 1ull << (uint32_t)s;
+            }
         }
-        int gs = scaled ? pr->fs_gather - 2 : -1;
-        NvnTexture *gt = gs >= 0 && fabsf(tex_sc[1][gs][0] - pass_sx) < 0.01f * pass_sx &&
-                         fabsf(tex_sc[1][gs][1] - pass_sy) < 0.01f * pass_sy ? shader_texture_object(1, &pr->fi->tex[gs]) : NULL;
+        int gs = -1;
+        NvnTexture *gt_slots[64];
+        if (gmask) {
+            uint32_t gtw[64], gth[64];
+            for (uint64_t m = gmask; m; m &= m - 1ull) {
+                int s = __builtin_ctzll(m);
+                if (s >= pr->fi->ntex) break;
+                NvnTexture *t = shader_texture_object(1, &pr->fi->tex[s]);
+                gt_slots[s] = t;
+                gtw[s] = (t && t->backend) ? t->width : 0u;
+                gth[s] = (t && t->backend) ? t->height : 0u;
+            }
+            gs = up_pick_gather_slot(gmask, pr->fi->ntex, st.rt.color[0]->width, st.rt.color[0]->height,
+                                     pass_sx, pass_sy, &tex_sc[1][0][0], gtw, gth);
+        }
+        NvnTexture *gt = gs >= 0 ? gt_slots[gs] : NULL;
         TexBackend *gb = gt ? gt->backend : NULL;
         if (gb && gt->width && gt->height) {
             up_fix.gw = st.rt.color[0]->width, up_fix.gh = st.rt.color[0]->height;
