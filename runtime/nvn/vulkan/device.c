@@ -812,6 +812,7 @@ static void create_device(void) {
             h11.storageBuffer16BitAccess = q_b16.storageBuffer16BitAccess;
             h12.timelineSemaphore = q_tl.timelineSemaphore;
             h12.shaderInt8 = q_i8.shaderInt8;
+            h12.shaderFloat16 = q_i8.shaderFloat16;
             h12.storageBuffer8BitAccess = q_b8.storageBuffer8BitAccess;
             h12.uniformAndStorageBuffer8BitAccess = q_b8.uniformAndStorageBuffer8BitAccess;
             h12.samplerMirrorClampToEdge = VK_TRUE;  // (its extension has no feature bit: compat_ok found it)
@@ -1029,6 +1030,9 @@ static void create_device(void) {
             n_ext -= 2;  // (the two map extensions were the last added)
         }
     }
+    // Native guest half operations also use this feature without frame generation.
+    f12.shaderFloat16 = e_i8.shaderFloat16 = h12.shaderFloat16;
+    g_vk.shader_float16 = h12.shaderFloat16;
 #ifdef TOTK_LSFG
     // Frame generation (framegen.c; lsfg/, GPL-3.0-or-later): its shaders use 16-bit floats, storage images without a
     // format and of the extended formats, and null descriptors - on where the driver has them (framegen.c checks them all)
@@ -1043,8 +1047,6 @@ static void create_device(void) {
             r2.pNext = f.pNext;
             f.pNext = &r2;
         }
-        f12.shaderFloat16 = e_i8.shaderFloat16 = h12.shaderFloat16;
-        g_vk.shader_float16 = h12.shaderFloat16;
         b->shaderStorageImageExtendedFormats = h->shaderStorageImageExtendedFormats;
         b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
     }

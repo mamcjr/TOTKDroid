@@ -67,6 +67,7 @@ enum {
     MW_TF_STATE_IFCHAIN   = 1u << 25,  // (maxwell_state_ifchain: Arm r49 state machines as if / else chains)
     MW_TF_STATE_SPLIT     = 1u << 26,  // (maxwell_state_split: split very long straight-line state cases)
     MW_TF_IADD32_PLAIN     = 1u << 27,  // (maxwell_iadd32_plain: IADD32I without carry as a 32-bit add, r49p1 only)
+    MW_TF_FP16_ALU        = 1u << 28,  // (fragment only: native f16vec2 for SM53 half-ops)
 };
 enum {
     MW_TE_NO_VS_SNAP        = 1u << 0,
