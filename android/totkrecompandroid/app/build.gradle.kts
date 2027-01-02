@@ -30,7 +30,6 @@ android {
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
-        applicationId = "com.totkrecompandroid"
         minSdk = 30
         targetSdk = 36
         versionCode = 24
@@ -48,6 +47,26 @@ android {
                 val lsfg = providers.gradleProperty("totkLsfg").getOrElse("true") != "false"
                 arguments += "-DTOTK_LSFG=${if (lsfg) "ON" else "OFF"}"
             }
+        }
+    }
+
+    // Two packages of the same app, both in every release (as BOTWRecompAndroid #684): "standard" (com.totkrecompandroid)
+    // and "antutu", under AnTuTu's package name - some systems (HyperOS on a POCO X8 Pro, Dimensity / Mali-G720) keep a
+    // known benchmark's GPU clocks higher, 45 -> 60 fps in BOTW there. The antutu one is a separate app with its own data
+    // folder (Android/data/com.antutu.ABenchMark/files) and can't be installed next to the real AnTuTu.
+    // gradlew assembleRelease builds both: app/build/outputs/apk/{standard,antutu}/release/
+    flavorDimensions += "package"
+    productFlavors {
+        create("standard") {
+            dimension = "package"
+            applicationId = "com.totkrecompandroid"
+            manifestPlaceholders["appLabel"] = "TOTKDroid"
+        }
+        create("antutu") {
+            dimension = "package"
+            applicationId = "com.antutu.ABenchMark"
+            versionNameSuffix = "-antutu"
+            manifestPlaceholders["appLabel"] = "TOTKDroid (AnTuTu)"
         }
     }
 
@@ -104,6 +123,14 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// the launcher shortcuts' target package, per flavor (res/xml/shortcuts.xml: XML resources get no ${applicationId})
+androidComponents {
+    onVariants { v ->
+        v.resValues.put(v.makeResValueKey("string", "app_package"),
+                        com.android.build.api.variant.ResValue(v.applicationId.get(), "this build's package"))
     }
 }
 

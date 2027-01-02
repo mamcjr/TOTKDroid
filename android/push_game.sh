@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 R=$PWD
 SRC=${1:?usage: android/push_game.sh <folder with exefs/ and romfs/>}
 # (GAME_DEST / GAMELIB_OUT: another game version in its own data root, files/v<version> - android/run_ver.sh)
-D=${GAME_DEST:-/sdcard/Android/data/com.totkrecompandroid/files/extracted}
+D=${GAME_DEST:-/sdcard/Android/data/${TOTK_PKG:-com.totkrecompandroid}/files/extracted}
 LIB=${GAMELIB_OUT:-android/out}
 DEV_TMP=/data/local/tmp/totkrecompandroid
 

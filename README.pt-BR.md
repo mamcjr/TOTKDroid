@@ -22,6 +22,12 @@ do app (30/10/2026). O endereço antigo do repositório redireciona para cá. O 
 > prólogo e 54-57 no bosque da ilha; em sessões longas o calor do celular baixa isso para ~45. O plano e o estado de
 > cada fase estão em [docs/TOTK-PORT.md](docs/TOTK-PORT.md). Versões: [Releases](https://github.com/mamcjr/TOTKDroid/releases).
 
+As versões depois da 0.6.3-beta também trazem um APK `-antutu`: o mesmo app com o nome de pacote do AnTuTu
+(`com.antutu.ABenchMark`), já que alguns sistemas mantêm o clock da GPU mais alto para um benchmark (no BOTWRecompAndroid,
+45 -> 60 fps num POCO X8 Pro com HyperOS; ainda não medido no TOTKDroid). Em outros celulares pode não mudar nada, ou
+esquentar mais. Ele é instalado como outro app, com arquivos do jogo, saves e configurações próprios (Arquivos do jogo >
+Usar onde estão evita uma segunda cópia do jogo), e não pode ser instalado enquanto o AnTuTu de verdade estiver.
+
 ## Plataforma
 
 Somente Android (arm64, Vulkan). Windows, Linux ou macOS servem como máquina de desenvolvimento, com o SDK/NDK do
@@ -71,12 +77,20 @@ Com o SDK / NDK do Android e o seu dump em `Dump/0100F2C0115B6000/` (`exefs/` e 
 
 ```bash
 cd tools && python totk_dump.py                              # confere o dump (módulos, versão, romfs)
-cd android/totkrecompandroid && ./gradlew assembleDebug      # o app
+cd android/totkrecompandroid && ./gradlew assembleStandardDebug  # o app
 ROMFS_HOST=1 android/push_game.sh Dump/0100F2C0115B6000      # os arquivos do jogo para o celular
 # opcional, só para desenvolvimento - o código recompilado (rode com LARECOMP_NATIVE=0):
 # android/build_gamelib.sh Dump/0100F2C0115B6000/exefs       # ~20 min num PC, depois push_game.sh de novo
 android/run_boot.sh 120                                      # inicia o jogo, log em android/out/boot.log
 ```
+
+O app tem dois flavors: `standard` (`com.totkrecompandroid`) e `antutu` (`com.antutu.ABenchMark`, versão com `-antutu`).
+`android/push_game.sh`, `run_boot.sh` e `run_ver.sh` aceitam `TOTK_PKG=com.antutu.ABenchMark` para o segundo.
+
+**Releases** levam os dois APKs. `./gradlew assembleRelease` gera os dois, assinados com a chave de
+`~/.totkrecompandroid/keystore.properties`: `app/build/outputs/apk/standard/release/app-standard-release.apk` como
+`TOTKDroid-<versão>.apk` e `app/build/outputs/apk/antutu/release/app-antutu-release.apk` como
+`TOTKDroid-<versão>-antutu.apk`. As notas dizem que o `-antutu` não pode ser instalado junto com o AnTuTu de verdade.
 
 ## Apoie o projeto
 
