@@ -95,7 +95,7 @@ typedef struct {
     uint8_t pred_used[8];
     uint32_t in_attr_mask, out_attr_mask;
     uint32_t vs_in_comp[32];
-    bool uses_branches, uses_cc, uses_local, uses_vid, uses_iid, uses_frag_coord, uses_front_facing, uses_lane;
+    bool uses_branches, uses_cc, uses_local, uses_vid, uses_iid, uses_frag_coord, uses_front_facing, uses_lane, uses_quad;
     bool uses_rscale;  // resolution-scale table (fragment/compute only)
     uint32_t flat_mask;           // fragment inputs using constant (flat) interpolation
     uint32_t noperspective_mask;  // fragment inputs using pass (linear) interpolation
@@ -2243,8 +2243,13 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         if (c->stage != STAGE_FRAGMENT) {
             sprintf(t, "as_type<uint>(%s + %s)", F(R(a)), F(R((int)bits(w, 20, 8))));
         } else {
-            c->uses_lane = true;
-            sprintf(t, "as_type<uint>(fswzadd(%s, %s, 0x%02xu, lane))", F(R(a)), F(R((int)bits(w, 20, 8))), swz);
+            if (c->glsl && !has_lanes(c)) c->uses_quad = true;
+            else c->uses_lane = true;
+            // without subgroup operations the lane is the pixel's place in its 2x2 quad: gl_SubgroupInvocationID there
+            // is an instruction the Adreno 6xx before the 660 don't have (Turnip: getfiberid), and the device is lost
+            // (#192, #242, #270, #275: the stones around ruins, the caves and the Depths)
+            sprintf(t, "as_type<uint>(fswzadd(%s, %s, 0x%02xu, %s))", F(R(a)), F(R((int)bits(w, 20, 8))), swz,
+                    c->uses_quad ? "quad_lane()" : "lane");
         }
         set_reg(c, d, t);
     } else if (OPM(0x5b40000000000000ull, 0xfff0000000000000ull) || OPM(0x4b40000000000000ull, 0xfff0000000000000ull) ||
@@ -2498,7 +2503,12 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         char bb[32];
         const char *bv = bits(w, 28, 1) ? (sprintf(bb, "%uu", (unsigned)bits(w, 20, 5)), bb) : R((int)bits(w, 20, 8));
         int pd = (int)bits(w, 48, 3);
-        if (c->stage == STAGE_VERTEX || (c->glsl && !has_lanes(c))) {
+        if (c->glsl && c->stage == STAGE_FRAGMENT && !has_lanes(c) && mode == 3 && bits(w, 28, 1) && bits(w, 20, 5) - 1 < 3) {
+            // the value of a pixel of the same quad, for FSWZADD's differences: from the derivatives (quad_xor)
+            c->uses_quad = true;
+            sprintf(t, "quad_xor(%s, %uu)", R(a), (unsigned)bits(w, 20, 5));
+            set_reg(c, d, t);
+        } else if (c->stage == STAGE_VERTEX || (c->glsl && !has_lanes(c))) {
             set_reg(c, d, R(a));  // no SIMD-group functions in vertex functions (or the driver's stage: has_lanes): lane-local value
         } else if (c->glsl) {  // a quad xor (lane mask < 4) is the subgroup xor within the quad
             static const char *const fn[] = {"subgroupShuffle", "subgroupShuffleUp", "subgroupShuffleDown", "subgroupShuffleXor"};
@@ -3606,6 +3616,14 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (info->uses_gmem && maxwell_gmem_bda)
         sp(&s, "#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_buffer_reference_uvec2 : require\n");
     sp(&s, "%s", glsl_prelude);
+    if (c->uses_quad)
+        // (a driver without subgroup operations in fragment shaders) the pixel's place in its quad, and a neighbour's
+        // value from the derivative; a value with no finite, non-zero derivative - an integer's bits too - stays as it is
+        sp(&s, "uint quad_lane() { uvec2 q = uvec2(gl_FragCoord.xy) & 1u; return q.x | (q.y << 1u); }\n"
+               "uint quad_xor(uint v, uint m) { float f = uintBitsToFloat(v); uint l = quad_lane(); float d = 0.0f;"
+               " if ((m & 1u) != 0u) d += (l & 1u) != 0u ? -dFdx(f) : dFdx(f);"
+               " if ((m & 2u) != 0u) d += (l & 2u) != 0u ? -dFdy(f) : dFdy(f);"
+               " return abs(d) > 0.0f && abs(d) < 1e30f ? floatBitsToUint(f + d) : v; }\n");
     if (maxwell_no_int64) sp(&s, "%s", glsl_int32_helpers);
     if (maxwell_native_half && stage != STAGE_VERTEX) {
         // (maxwell_native_half) halves by the GPU's own conversion outside vertex shaders: the bitwise h2f (kept for
