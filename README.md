@@ -23,6 +23,12 @@ it updates over an installed copy with its saves.
 > and the state of each phase are in [docs/TOTK-PORT.md](docs/TOTK-PORT.md) (in Portuguese).
 > Releases: [Releases](https://github.com/mamcjr/TOTKDroid/releases).
 
+Releases after 0.6.3-beta also have an `-antutu` APK: the same app under AnTuTu's package name
+(`com.antutu.ABenchMark`), since some systems keep a benchmark's GPU clocks higher (in BOTWRecompAndroid, 45 -> 60 fps on a
+POCO X8 Pro with HyperOS; not measured with TOTKDroid yet). On other phones it may change nothing, or make the phone
+hotter. It installs as a separate app, with its own game files, saves and settings (Game Files > Use them in place avoids
+a second copy of the game), and can't be installed while the real AnTuTu is.
+
 ## Supported platform
 
 Android only (arm64, Vulkan). Windows, Linux or macOS may be used as development hosts with the Android SDK/NDK.
@@ -73,12 +79,20 @@ With the Android SDK / NDK and your dump in `Dump/0100F2C0115B6000/` (`exefs/` a
 
 ```bash
 cd tools && python totk_dump.py                              # check the dump (modules, version, romfs)
-cd android/totkrecompandroid && ./gradlew assembleDebug      # the app
+cd android/totkrecompandroid && ./gradlew assembleStandardDebug  # the app
 ROMFS_HOST=1 android/push_game.sh Dump/0100F2C0115B6000      # the game files onto the phone
 # optional, development only - the recompiled game code (run it with LARECOMP_NATIVE=0):
 # android/build_gamelib.sh Dump/0100F2C0115B6000/exefs       # ~20 min on a PC, then push_game.sh again
 android/run_boot.sh 120                                      # start the game, log to android/out/boot.log
 ```
+
+The app has two flavors: `standard` (`com.totkrecompandroid`) and `antutu` (`com.antutu.ABenchMark`, version name
+`-antutu`). `android/push_game.sh`, `run_boot.sh` and `run_ver.sh` take `TOTK_PKG=com.antutu.ABenchMark` for the second one.
+
+**Releases** ship both APKs. `./gradlew assembleRelease` builds both, signed with the key from
+`~/.totkrecompandroid/keystore.properties`: `app/build/outputs/apk/standard/release/app-standard-release.apk` as
+`TOTKDroid-<version>.apk` and `app/build/outputs/apk/antutu/release/app-antutu-release.apk` as
+`TOTKDroid-<version>-antutu.apk`. The notes say the `-antutu` one can't be installed next to the real AnTuTu.
 
 ## Support the project
 

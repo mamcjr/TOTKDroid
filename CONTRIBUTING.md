@@ -27,7 +27,8 @@ Open a [GitHub issue](https://github.com/mamcjr/TOTKRecompAndroid/issues). Pleas
 
 Android is the only application target. The plan and phase notes are in [docs/TOTK-PORT.md](docs/TOTK-PORT.md)
 (Portuguese); BOTWRecompAndroid's, where the engine comes from, in [docs/botw/BOTW-PORT.md](docs/botw/BOTW-PORT.md).
-Build the APK with `cd android/totkrecompandroid && ./gradlew assembleDebug` (Windows: `gradlew.bat assembleDebug`).
+Build the APK with `cd android/totkrecompandroid && ./gradlew assembleStandardDebug` (Windows: `gradlew.bat assembleStandardDebug`;
+`assembleDebug` also builds the `antutu` flavor, the same app under AnTuTu's package name).
 Check your dump with `cd tools && python totk_dump.py`. Build its game library with
 `android/build_gamelib.sh Dump/0100F2C0115B6000/exefs`.
 
