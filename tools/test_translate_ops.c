@@ -139,12 +139,40 @@ static const char prelude[] =
     "    if (got != want) { printf(\"FAIL %s: got 0x%08x, want 0x%08x\\n\", name, got, want); fails++; }\n"
     "}\n";
 
+// A fragment shader's quad differences (SHFL.XOR by 1, then FSWZADD) use subgroup operations only where the driver has
+// them in fragment shaders: gl_SubgroupInvocationID alone loses the device on an Adreno 650 (#192, #270).
+static int quad_without_subgroups(void) {
+    uint64_t prog[16 + 8] = {0};
+    prog[6] = 0x62 | 0x14 << 8;  // the SPH's first word, a pixel shader's
+    uint64_t *code = prog + 16;
+    code[1] = 0xef10000000000000ull | PT_GUARD | 7ull << 48 | 3ull << 30 | 1ull << 28 | 1ull << 20 | 2ull << 8 | 1;  // r1 = r2 of lane ^ 1
+    code[2] = 0x50f8000000000000ull | PT_GUARD | 0x99ull << 28 | 2ull << 20 | 1ull << 8 | 0;  // r0 = the difference
+    code[3] = EXIT;
+    code[5] = code[6] = code[7] = NOP;
+    int bad = 0;
+    for (int with = 0; with < 2; with++) {
+        maxwell_subgroup_stages = with ? ~0u : 1u << STAGE_COMPUTE;
+        ShaderKey key = {.glsl = 1};
+        ShaderInfo *s = maxwell_translate((const uint8_t *)prog, sizeof prog, STAGE_FRAGMENT, &key);
+        const char *b = s->msl ? strstr(s->msl, "void main()") : NULL;
+        bool sub = b && strstr(b, "gl_SubgroupInvocationID") && strstr(b, "subgroupShuffleXor("), none = b && !strstr(b, "ubgroup");
+        bool quad = b && strstr(b, "quad_xor(") && strstr(b, "quad_lane()");
+        if (with ? !sub || quad : !none || !quad) {
+            printf("FAIL quad differences %s subgroups: %s\n", with ? "with" : "without", s->msl ? "wrong text" : s->error);
+            bad++;
+        }
+        maxwell_free(s);
+    }
+    maxwell_subgroup_stages = ~0u;
+    return bad;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <out.cpp>\n", argv[0]); return 2; }
     FILE *o = fopen(argv[1], "w");
     if (!o) { perror(argv[1]); return 2; }
     fputs(prelude, o);
-    int n, bad = 0;
+    int n, bad = quad_without_subgroups();
     const Case *cs = cases(&n);
     for (int i = 0; i < n; i++) {
         uint64_t prog[16];
